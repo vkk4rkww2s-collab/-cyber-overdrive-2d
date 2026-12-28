@@ -18,6 +18,20 @@
             write: function (key, value) { data[String(key)] = String(value); }
         };
     })();
+    // 画面の揺れ設定: デフォルトは「なし」(酔い防止)。設定(⚙)で 弱め/あり に変更できる。
+    // オンライン対戦でも揺れは各端末の設定で決まる(相手側の揺れが送られてくることはない)。
+    window.__shakeMode = (function () {
+        var m = null;
+        try { m = window.__mem.read('cyber_shake_mode'); } catch (e) {}
+        return (m === 'WEAK' || m === 'ON') ? m : 'OFF';
+    })();
+    window.__shakeScale = function () {
+        return window.__shakeMode === 'ON' ? 1 : (window.__shakeMode === 'WEAK' ? 0.22 : 0);
+    };
+    window.__setShakeMode = function (m) {
+        window.__shakeMode = (m === 'WEAK' || m === 'ON') ? m : 'OFF';
+        try { window.__mem.write('cyber_shake_mode', window.__shakeMode); } catch (e) {}
+    };
     </script>
     <script src="https://cdn.tailwindcss.com/3.4.17"></script>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
@@ -113,6 +127,9 @@
         @keyframes gachaSpin { to { transform: rotate(360deg); } }
         i.fa-fallback::before, i.fa-fallback::after { content: none !important; display: none !important; }
         .gacha-spin { animation: gachaSpin 0.4s linear infinite; }
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+        }
     </style>
 
     <style>
@@ -392,7 +409,7 @@
             </div>
 
             <div id="settingsOverlay" style="display:none" class="absolute inset-0 bg-gray-950/95 flex-col items-center justify-center p-3 z-[60] text-center">
-                <div class="w-full max-w-sm bg-gray-900 border-2 border-cyan-400 rounded-lg p-3 flex flex-col gap-2 font-mono">
+                <div class="w-full max-w-sm max-h-full overflow-y-auto bg-gray-900 border-2 border-cyan-400 rounded-lg p-3 flex flex-col gap-2 font-mono">
                     <h2 class="text-xs sm:text-sm font-black text-cyan-300 tracking-widest">⚙ SETTINGS</h2>
                     <div class="text-[10px] text-yellow-300 text-left">操作方式</div>
                     <div class="flex gap-1.5">
@@ -408,6 +425,13 @@
                             <button type="button" tabindex="-1" id="sensHigh" class="opt-btn">高（出やすい）</button>
                         </div>
                     </div>
+                    <div class="text-[10px] text-yellow-300 text-left">画面の揺れ</div>
+                    <div class="flex gap-1.5">
+                        <button type="button" tabindex="-1" id="shakeOff" class="opt-btn">なし</button>
+                        <button type="button" tabindex="-1" id="shakeWeak" class="opt-btn">弱め</button>
+                        <button type="button" tabindex="-1" id="shakeOn" class="opt-btn">あり</button>
+                    </div>
+                    <div class="text-[8px] text-gray-300 text-left leading-snug">初期設定は「なし」。画面が揺れて酔う場合は「なし」のままがおすすめ</div>
                     <button type="button" tabindex="-1" id="closeSettingsBtn" class="mt-1 py-1.5 bg-cyan-500 hover:bg-cyan-400 text-gray-950 font-black text-xs rounded border-2 border-cyan-200 active:scale-95">閉じる</button>
                 </div>
             </div>
@@ -2134,6 +2158,9 @@
         let floatingTexts = [];
         let screenShakeTime = 0;
         let screenShakeIntensity = 0;
+        let screenShakeDuration = 1;
+        let shakeOffX = 0;
+        let shakeOffY = 0;
         let goal = { x: 4650, y: 390, width: 60, height: 110, active: true };
         let boss = null;
         let bossProjectiles = [];
@@ -2179,8 +2206,12 @@
         }
 
         function triggerScreenShake(duration = 8, intensity = 4) {
-            screenShakeTime = duration;
-            screenShakeIntensity = intensity;
+            const scale = window.__shakeScale ? window.__shakeScale() : 0;
+            if (scale <= 0) { screenShakeTime = 0; screenShakeIntensity = 0; shakeOffX = 0; shakeOffY = 0; return; }
+            // 弱めのときは時間も強さも大幅に抑える
+            screenShakeDuration = Math.max(1, Math.round(duration * (scale < 1 ? 0.6 : 1)));
+            screenShakeTime = screenShakeDuration;
+            screenShakeIntensity = Math.min(intensity * scale, scale < 1 ? 2.5 : intensity);
         }
 
         function createShockwave(x, y, color = '#00f0ff', maxRadius = 50) {
@@ -3874,7 +3905,12 @@
 
             if (gameMode === 'TOWER') {
                 let targetCamY = player.y - GAME_HEIGHT * 0.55;
-                if (targetCamY < cameraY) cameraY = targetCamY;
+                if (targetCamY < cameraY) {
+                    // 急に跳ね上がらず、滑らかに追従する(大きく離れたときだけ速く)
+                    const dy = targetCamY - cameraY;
+                    cameraY += dy * (dy < -260 ? 0.45 : 0.14);
+                    if (player.y < cameraY + 70) cameraY = player.y - 70; // 画面上からはみ出さない安全策
+                }
                 cameraX = 0;
 
                 if (player.y > cameraY + GAME_HEIGHT + 30) {
@@ -3895,8 +3931,23 @@
                 }
             } else {
                 let targetCameraX = player.x - GAME_WIDTH / (window.__camDiv || 3);
-                cameraX = Math.max(0, Math.min(STAGE_WIDTH - GAME_WIDTH, targetCameraX));
-                cameraY = window.__routeCamY ? window.__routeCamY() : 0;
+                targetCameraX = Math.max(0, Math.min(Math.max(0, STAGE_WIDTH - GAME_WIDTH), targetCameraX));
+                const targetCameraY = window.__routeCamY ? window.__routeCamY() : 0;
+                {
+                    // カメラは即座に張り付かず滑らかに追従する。ワープ等の大移動だけ即座に合わせる
+                    const dx = targetCameraX - cameraX, dy = targetCameraY - cameraY;
+                    if (Math.abs(dx) > 420 || Math.abs(dy) > 320) {
+                        cameraX = targetCameraX; cameraY = targetCameraY;
+                    } else {
+                        cameraX += dx * (Math.abs(dx) > 160 ? 0.30 : 0.15);
+                        cameraY += dy * (Math.abs(dy) > 140 ? 0.28 : 0.13);
+                        if (Math.abs(targetCameraX - cameraX) < 0.05) cameraX = targetCameraX;
+                        if (Math.abs(targetCameraY - cameraY) < 0.05) cameraY = targetCameraY;
+                    }
+                    // 追従の遅れでプレイヤーが画面端から消えないよう最低限だけ補正
+                    cameraX = Math.max(player.x - (GAME_WIDTH - 70), Math.min(player.x - 30, cameraX));
+                    cameraX = Math.max(0, Math.min(Math.max(0, STAGE_WIDTH - GAME_WIDTH), cameraX));
+                }
 
                 if (window.__routeFall ? window.__routeFall() : player.y > GAME_HEIGHT + 20) {
                     if (player.hasFallGuard) {
@@ -4624,14 +4675,20 @@
             ctx.restore();
 
             ctx.save();
-            let shakeX = 0;
-            let shakeY = 0;
-            if (screenShakeTime > 0) {
-                shakeX = (Math.random() - 0.5) * screenShakeIntensity;
-                shakeY = (Math.random() - 0.5) * screenShakeIntensity;
+            // 揺れはランダムに跳ねさせず、減衰しながら滑らかに戻す(設定が「なし」なら常に0)
+            if (screenShakeTime > 0 && window.__shakeScale && window.__shakeScale() > 0) {
+                const decay = screenShakeTime / Math.max(1, screenShakeDuration);
+                const amp = screenShakeIntensity * decay;
+                shakeOffX += ((Math.random() - 0.5) * amp - shakeOffX) * 0.35;
+                shakeOffY += ((Math.random() - 0.5) * amp - shakeOffY) * 0.35;
                 screenShakeTime--;
+            } else {
+                screenShakeTime = 0;
+                shakeOffX *= 0.6; shakeOffY *= 0.6;
+                if (Math.abs(shakeOffX) < 0.05) shakeOffX = 0;
+                if (Math.abs(shakeOffY) < 0.05) shakeOffY = 0;
             }
-            ctx.translate(-Math.floor(cameraX) + shakeX, -Math.floor(cameraY) + shakeY);
+            ctx.translate(-cameraX + shakeOffX, -cameraY + shakeOffY);
 
             for (let plat of platforms) {
                 if (plat.type === 'vanish' && !plat.active) continue; if (window.__platDraw && window.__platDraw(plat)) continue;
@@ -5476,6 +5533,10 @@
         $('sensMid').classList.toggle('sel', sens === 'MID');
         $('sensHigh').classList.toggle('sel', sens === 'HIGH');
         $('sensWrap').style.display = $('stickHelp').style.display = ctrlMode === 'STICK' ? '' : 'none';
+        const sm = window.__shakeMode || 'OFF';
+        if ($('shakeOff')) $('shakeOff').classList.toggle('sel', sm === 'OFF');
+        if ($('shakeWeak')) $('shakeWeak').classList.toggle('sel', sm === 'WEAK');
+        if ($('shakeOn')) $('shakeOn').classList.toggle('sel', sm === 'ON');
     }
     function setMode(m) { ctrlMode = m; store.set(MODE_KEY, m); pid = null; release(); refresh(); }
     function setSens(s) { sens = s; store.set(SENS_KEY, s); refresh(); }
@@ -5499,6 +5560,9 @@
     $('sensLow').addEventListener('click', () => setSens('LOW'));
     $('sensMid').addEventListener('click', () => setSens('MID'));
     $('sensHigh').addEventListener('click', () => setSens('HIGH'));
+    [['shakeOff', 'OFF'], ['shakeWeak', 'WEAK'], ['shakeOn', 'ON']].forEach(([id, m]) => {
+        const b = $(id); if (b) b.addEventListener('click', () => { if (window.__setShakeMode) window.__setShakeMode(m); refresh(); });
+    });
     refresh();
 })();
 </script>
@@ -5769,7 +5833,7 @@ update = function () {
 
 // ---- 描画 ----
 function drawFx() {
-  ctx.save(); ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+  ctx.save(); ctx.translate(-cameraX, -cameraY);
   meteors.forEach(m => {
     ctx.strokeStyle = 'rgba(251,146,60,.6)'; ctx.lineWidth = 6; ctx.beginPath(); ctx.moveTo(m.x - m.vx * 5, m.y - m.vy * 5); ctx.lineTo(m.x, m.y); ctx.stroke();
     ctx.fillStyle = '#fb923c'; ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, 7); ctx.fill();
@@ -5941,7 +6005,7 @@ const _reset2 = resetGame; resetGame = function () { _reset2(); orbT = 0; orbBak
 
 // ---- 描画 ----
 function drawFx2() {
-  ctx.save(); ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+  ctx.save(); ctx.translate(-cameraX, -cameraY);
   const p = Date.now() * 0.01, cx = F.pcx(), cy = F.pcy();
   if (orbT > 0) { ctx.strokeStyle = `rgba(251,146,60,${0.4 + 0.3 * Math.sin(p)})`; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(cx, cy, player.satOrbitRadius, 0, 7); ctx.stroke(); }
   if (legT > 0) { ctx.strokeStyle = `rgba(244,114,182,${0.5 + 0.3 * Math.sin(p * 2)})`; ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(cx, cy, 40, 0, 7); ctx.stroke(); if (golem && golem.hp > 0) { ctx.beginPath(); ctx.arc(golem.x + golem.width / 2, golem.y + golem.height / 2, 44, 0, 7); ctx.stroke(); } }
@@ -6083,7 +6147,7 @@ function drawGiant() {
   if (gs < 1.15) return;
   const col = (CHARACTER_FRAMES[selectedFrameId] || CHARACTER_FRAMES.BALANCED).color, p = Date.now() * 0.01;
   const cx = player.x + player.width / 2, cy = player.y + player.height / 2, right = player.facing !== 'left';
-  ctx.save(); ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+  ctx.save(); ctx.translate(-cameraX, -cameraY);
   ctx.strokeStyle = `rgba(239,68,68,${0.5 + 0.3 * Math.sin(p)})`; ctx.lineWidth = 4;
   ctx.beginPath(); ctx.arc(cx, cy, player.height * 0.78, 0, 7); ctx.stroke();
   ctx.fillStyle = col; ctx.fillRect(right ? player.x + player.width - 14 * gs : player.x + 2 * gs, player.y + 10 * gs, 12 * gs, 8 * gs);
@@ -6338,7 +6402,7 @@ draw = function () { _d5(); drawGiant(); drawWarn(); };
     const rdy = cd <= 0 && !dodge; if (btn.classList.contains('skill-ready') !== rdy) btn.classList.toggle('skill-ready', rdy);
     if (!dodge) return;
     const col = (CHARACTER_FRAMES[selectedFrameId] || CHARACTER_FRAMES.BALANCED).color, cx = F.pcx(), cy = F.pcy();
-    ctx.save(); ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+    ctx.save(); ctx.translate(-cameraX, -cameraY);
     if (dodge.phase === 'ghost') {
       dodge.trail.forEach((t, i) => { ctx.globalAlpha = 0.07 + 0.05 * i; ctx.fillStyle = col; ctx.fillRect(t.x, t.y, t.w, t.h); });
       ctx.globalAlpha = 0.28 + 0.1 * Math.sin(Date.now() * 0.03); ctx.fillStyle = col; ctx.fillRect(player.x, player.y, player.width, player.height);
@@ -6974,7 +7038,7 @@ window.__playerSword = function (frame) {
     draw = function () { _draw(); drawG(); };
     function drawG() {
         ctx.save();
-        ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+        ctx.translate(-cameraX, -cameraY);
         const vx0 = cameraX - 120, vx1 = cameraX + GAME_WIDTH + 120, T = tick;
         for (const p of platforms) {
             if (!p.gim || p.x > vx1 || p.x + p.width < vx0 || (p.type === 'vanish' && !p.active)) continue;
@@ -7450,7 +7514,7 @@ window.__playerSword = function (frame) {
     draw = function () { _draw(); drawFx(); };
     function drawFx() {
         ctx.save();
-        ctx.translate(-Math.floor(cameraX), -Math.floor(cameraY));
+        ctx.translate(-cameraX, -cameraY);
         const vx0 = cameraX - 150, vx1 = cameraX + GAME_WIDTH + 150, now = Date.now();
         for (const s of shells) {
             ctx.shadowColor = '#fb923c'; ctx.shadowBlur = 10; ctx.fillStyle = '#fed7aa'; ctx.beginPath(); ctx.arc(s.x, s.y, 6, 0, 7); ctx.fill();
@@ -8434,7 +8498,7 @@ body.landscape-ui > header { gap: 4px !important; }
             minX = Math.min(minX, f.x); maxX = Math.max(maxX, f.x + f.w);
             minY = Math.min(minY, f.y - 36); maxY = Math.max(maxY, f.y + f.h + 4); // 頭上のタグ分も含める
         });
-        const spanX = (maxX - minX) + 150, spanY = (maxY - minY) + 56;
+        const spanX = (maxX - minX) + 190, spanY = (maxY - minY) + 76; // 余白を広めに取り、急なズーム補正を減らす
         const z = clamp(Math.min(1, (W - 28) / spanX, (H - CAM_TOP - 10) / spanY), 0.42, 1);
         const vw = W / z, cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
         let x = cx - vw / 2;
@@ -8469,13 +8533,13 @@ body.landscape-ui > header { gap: 4px !important; }
     function updateCam(snap) {
         const t = camTarget();
         if (snap) { D.cam = t.x; D.camY = t.y; D.zoom = t.z; return; }
-        // ズームアウトは速く（見失わない）、ズームインはゆっくり（画面が暴れない）
-        D.zoom += (t.z - D.zoom) * (t.z < D.zoom ? 0.38 : 0.055);
+        // ズームはどちら向きも急激に変えない（アウトはやや速め、インはゆっくり）
+        D.zoom += (t.z - D.zoom) * (t.z < D.zoom ? 0.20 : 0.04);
         const nearEdge = camFighters().some(f => {
             const sx = (f.x + f.w / 2 - D.cam) * D.zoom, sy = (f.y + f.h / 2 - D.camY) * D.zoom;
-            return sx < 70 || sx > W - 70 || sy < CAM_TOP + 40 || sy > H - 50;
+            return sx < 90 || sx > W - 90 || sy < CAM_TOP + 55 || sy > H - 65;
         });
-        const rate = nearEdge ? 0.42 : 0.14;
+        const rate = nearEdge ? 0.24 : 0.09;
         D.cam += (t.x - D.cam) * rate;
         D.camY += (t.y - D.camY) * rate;
         enforceCam();
@@ -9343,7 +9407,20 @@ body.landscape-ui > header { gap: 4px !important; }
           for (let x = gx; x <= W; x += gs) { ctx.moveTo(x, 0); ctx.lineTo(x, H); } for (let y = gy; y <= H; y += gs) { ctx.moveTo(0, y); ctx.lineTo(W, y); } }
         ctx.stroke();
         ctx.save();
-        if (D.shake > 0) ctx.translate((R() - 0.5) * D.shake, (R() - 0.5) * D.shake);
+        {
+            // 対戦の揺れも設定に従う（初期設定「なし」では揺れない）。弱め/ありでも滑らかに減衰させる
+            const shScale = window.__shakeScale ? window.__shakeScale() : 0;
+            if (D.shake > 0 && shScale > 0) {
+                const amp = Math.min(D.shake, 12) * shScale;
+                D.shakeX = (D.shakeX || 0) + ((R() - 0.5) * amp - (D.shakeX || 0)) * 0.35;
+                D.shakeY = (D.shakeY || 0) + ((R() - 0.5) * amp - (D.shakeY || 0)) * 0.35;
+            } else {
+                D.shakeX = (D.shakeX || 0) * 0.6; D.shakeY = (D.shakeY || 0) * 0.6;
+                if (Math.abs(D.shakeX) < 0.05) D.shakeX = 0;
+                if (Math.abs(D.shakeY) < 0.05) D.shakeY = 0;
+            }
+            if (D.shakeX || D.shakeY) ctx.translate(D.shakeX, D.shakeY);
+        }
         ctx.scale(D.zoom, D.zoom);
         ctx.translate(-D.cam, -D.camY);
         { const viewBottom = D.camY + H / D.zoom;
@@ -9925,10 +10002,10 @@ body.landscape-ui > header { gap: 4px !important; }
                 NET.jumpAcc = false; NET.pendAcc = [false,false,false,false];
             }
             D.t++;
-            D.fs.forEach(f => { if (f.tx !== undefined) { f.x += (f.tx - f.x) * 0.45; f.y += (f.ty - f.y) * 0.45; } });
-            D.cam += ((NET.camT || 0) - D.cam) * 0.4;
-            D.camY += ((NET.camYT || 0) - D.camY) * 0.4;
-            D.zoom += ((NET.zoomT || 1) - D.zoom) * 0.4;
+            D.fs.forEach(f => { if (f.tx !== undefined) { f.x += (f.tx - f.x) * 0.38; f.y += (f.ty - f.y) * 0.38; } });
+            D.cam += ((NET.camT || 0) - D.cam) * 0.25;
+            D.camY += ((NET.camYT || 0) - D.camY) * 0.25;
+            D.zoom += ((NET.zoomT || 1) - D.zoom) * 0.25;
             enforceCam();
             updatePadUI();
         }
